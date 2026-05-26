@@ -25,23 +25,51 @@ pip install -r requirements.txt
 ## Çalıştırma
 
 ```bash
-python main.py
+py main.py
 ```
+
+## EXE oluşturma
+
+```bash
+build.bat
+```
+
+veya:
+
+```bash
+py -m pip install pyinstaller
+py -m PyInstaller soundbooster.spec --noconfirm --clean
+```
+
+**Klasör sürümü** (`build.bat` — önerilen, daha hızlı açılır):
+
+```
+dist\SoundBooster\SoundBooster.exe
+```
+
+`dist\SoundBooster` klasörünün tamamını kopyalayın.
+
+**Tek dosya** (`build_onefile.bat`):
+
+```
+dist\SoundBooster.exe
+```
+
+Python kurulu olmadan çalışır (yalnızca Windows 10/11).
 
 ## Boost nasıl çalışır?
 
-1. **Taban ses** — Hedef sesin tabanı (Windows %0–100)
-2. **Boost gücü** — Çarpan: `etkin = taban × boost / 100` (max %100)
+| Boost | Mod |
+|-------|-----|
+| %100  | Normal Windows ses kontrolü |
+| %110+ | **Ultra Boost** — WASAPI loopback ile dijital güçlendirme (%500'e kadar) |
+| %150+ | Ek olarak Loudness Equalization denenir |
 
-| Taban | Boost | Sistem sesi |
-|-------|-------|-------------|
-| %40   | %250  | %100        |
-| %30   | %250  | %75         |
-| %100  | %500  | %100 (değişmez) |
+**Hedef ses** = taban × boost / 100 (ör. taban %80 + boost %300 → **%240**)
 
-**Zaten %100'deyseniz:** Taban sesi %30–50'ye indirin, boost'u %200+ yapın.
-
-**%150+ boost:** Loudness Equalization otomatik denenir (yönetici önerilir).
+1. Müzik veya video **çalarken** boost'u %110 üzerine çıkarın.
+2. İlk kullanımda Windows yönetici izni isteyebilir (LEQ için).
+3. Equalizer APO kuruluysa ek Preamp gain uygulanır.
 
 ## Proje yapısı
 

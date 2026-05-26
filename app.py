@@ -282,8 +282,8 @@ class SoundBoosterApp(ctk.CTk):
 
         ctk.CTkLabel(
             self,
-            text="Örnek: Taban %40 + Boost %250 → çok daha yüksek ses.\n"
-            "Zaten %100'deyseniz taban sesi %30–50'ye indirin, boost'u artırın.",
+            text="Boost %110+ → Ultra Boost (dijital güçlendirme, %500'e kadar).\n"
+            "Müzik/video çalarken boost'u artırın. İlk seferde yönetici izni gerekebilir.",
             font=ctk.CTkFont(size=11),
             text_color=COLORS["text_dim"],
             justify="center",
@@ -293,7 +293,7 @@ class SoundBoosterApp(ctk.CTk):
         """full=True: taban sesi de oku (Yenile). Callback'te yalnızca sessiz."""
         self._updating_ui = True
         try:
-            if full:
+            if full and not self.audio.ultra_boost_active:
                 self._volume = self.audio.get_volume_percent()
                 self.volume_slider.set(self._volume)
             self._muted = self.audio.get_mute()
@@ -319,11 +319,12 @@ class SoundBoosterApp(ctk.CTk):
     def _show_status(self) -> None:
         msg = self.audio.last_enhancement_message
         if msg:
-            color = COLORS["accent"] if "uygulandı" in msg.lower() else COLORS["boost"]
+            ok_words = ("aktif", "uygulandı", "etkin", "preamp")
+            color = COLORS["accent"] if any(w in msg.lower() for w in ok_words) else COLORS["boost"]
             self.status_label.configure(text=msg, text_color=color)
-        elif self._boost >= self.audio.LEQ_BOOST_THRESHOLD and self._volume >= 95:
+        elif self._boost >= self.audio.ULTRA_BOOST_THRESHOLD:
             self.status_label.configure(
-                text="İpucu: Taban sesi %30–50 yapın, boost'u artırın — veya yönetici olarak çalıştırın (LEQ).",
+                text="Ultra Boost: ses çalarken boost'u artırın.",
                 text_color=COLORS["boost"],
             )
         else:
@@ -331,31 +332,39 @@ class SoundBoosterApp(ctk.CTk):
 
     def _update_labels(self) -> None:
         effective = self.audio.get_effective_percent(self._volume, self._boost)
-        actual = int(round(self.audio.get_volume_percent()))
         target = int(round(effective))
-        display = actual if not self._muted else target
+        ultra = self.audio.ultra_boost_active
+
+        if ultra or self._boost > 100:
+            display = target
+        else:
+            display = int(round(self.audio.get_volume_percent()))
 
         self.volume_display.configure(text=f"{display}%")
         self.vol_value_label.configure(text=f"{int(self._volume)}%")
         self.boost_value_label.configure(text=f"%{int(self._boost)}")
         self.boost_badge.configure(text=f"Boost: %{int(self._boost)}")
 
-        capped = effective >= 99.9 and self._boost > 100 and self._volume >= 99
         if self._muted:
             self.effective_label.configure(text="Sessiz", text_color=COLORS["mute"])
-        elif capped:
+        elif ultra:
             self.effective_label.configure(
-                text=f"Hedef: %{target} · Sistem: %{actual} — taban sesi düşürün veya LEQ",
+                text=f"Ultra Boost: %{target} hedef · Dijital güçlendirme açık",
+                text_color=COLORS["boost"],
+            )
+            self.volume_display.configure(text_color=COLORS["boost_high"])
+        elif self._boost > 100:
+            self.effective_label.configure(
+                text=f"Hedef çıkış: %{target}",
                 text_color=COLORS["boost"],
             )
             self.volume_display.configure(text_color=COLORS["boost"])
         else:
             self.effective_label.configure(
-                text=f"Hedef: %{target} · Sistem: %{actual}",
+                text=f"Sistem sesi: %{display}",
                 text_color=COLORS["text_dim"],
             )
-            color = COLORS["boost"] if self._boost > 150 else COLORS["accent"]
-            self.volume_display.configure(text_color=color)
+            self.volume_display.configure(text_color=COLORS["accent"])
 
         badge_color = COLORS["text_dim"]
         if self._boost >= 400:
@@ -402,6 +411,8 @@ class SoundBoosterApp(ctk.CTk):
 
     def _toggle_mute(self) -> None:
         self._muted = not self._muted
+        if self._muted:
+            self.audio.apply_volume_and_boost(self._volume, 100)
         self.audio.set_mute(self._muted)
         self._update_mute_button()
         if not self._muted:
@@ -422,7 +433,7 @@ class SoundBoosterApp(ctk.CTk):
             self._update_labels()
 
     def _on_close(self) -> None:
-        self.audio.set_external_change_handler(None)
+        self.audio.shutdown()
         self.destroy()
 
     @staticmethod

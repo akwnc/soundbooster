@@ -1,8 +1,9 @@
-"""Windows ses kontrolü — pycaw ile master volume, boost ve geliştirmeler."""
+"""Windows ses kontrolü — master volume, loopback ultra boost, LEQ."""
 
 from __future__ import annotations
 
 import threading
+import time
 from dataclasses import dataclass
 from typing import Callable
 
@@ -14,7 +15,14 @@ except ImportError as exc:
         "pycaw kurulu değil. Çalıştırın: pip install pycaw comtypes"
     ) from exc
 
-from enhancements import device_id_to_registry_guid, set_loudness_equalization
+from enhancements import (
+    boost_to_preamp_db,
+    device_id_to_registry_guid,
+    is_equalizer_apo_installed,
+    set_equalizer_apo_preamp,
+    set_loudness_equalization,
+)
+from loopback_boost import LoopbackBoostEngine
 
 
 @dataclass
@@ -47,7 +55,8 @@ class AudioController:
     MAX_VOLUME = 100
     MIN_BOOST = 100
     MAX_BOOST = 500
-    LEQ_BOOST_THRESHOLD = 150  # Bu üstünde Loudness EQ dene
+    LEQ_BOOST_THRESHOLD = 150
+    ULTRA_BOOST_THRESHOLD = 110  # %100 üzeri dijital güçlendirme
 
     def __init__(self) -> None:
         self._device = None
@@ -59,6 +68,9 @@ class AudioController:
         self._applying = False
         self._leq_enabled = False
         self._last_enhancement_message = ""
+        self._ultra_boost_active = False
+        self._saved_scalar_before_ultra: float | None = None
+        self._loopback = LoopbackBoostEngine()
         self._refresh_endpoint()
 
     def _refresh_endpoint(self) -> None:
@@ -114,30 +126,14 @@ class AudioController:
     def last_enhancement_message(self) -> str:
         return self._last_enhancement_message
 
+    @property
+    def ultra_boost_active(self) -> bool:
+        return self._ultra_boost_active
+
     def get_device_id(self) -> str | None:
         if self._device:
             return self._device.id
         return None
-
-    @staticmethod
-    def list_output_devices() -> list[AudioDevice]:
-        devices: list[AudioDevice] = []
-        try:
-            from pycaw.constants import EDataFlow
-
-            all_devices = AudioUtilities.GetAllDevices(
-                data_flow=EDataFlow.eRender.value
-            )
-        except Exception:
-            return devices
-
-        for dev in all_devices:
-            if getattr(dev, "state", None) != 1:
-                continue
-            name = dev.FriendlyName or "Bilinmeyen cihaz"
-            dev_id = getattr(dev, "id", None) or name
-            devices.append(AudioDevice(id=str(dev_id), name=str(name)))
-        return devices
 
     def get_default_device_name(self) -> str:
         try:
@@ -156,7 +152,6 @@ class AudioController:
             return -65.0, 0.0, 0.5
 
     def get_volume_percent(self) -> float:
-        """Sistemdeki anlık ses (dB aralığından hesaplanır)."""
         iface = self._volume_interface
         if not iface:
             return 0.0
@@ -195,22 +190,33 @@ class AudioController:
             self._applying = False
 
     @staticmethod
-    def compute_effective_scalar(volume_percent: float, boost_percent: float) -> float:
+    def compute_effective_percent(volume_percent: float, boost_percent: float) -> float:
+        """Hedef çıkış — boost > %100 iken %100'ü aşabilir."""
         vol = max(0.0, min(100.0, volume_percent)) / 100.0
         boost = max(100.0, boost_percent) / 100.0
-        return min(1.0, vol * boost)
+        return round(min(500.0, vol * boost * 100.0), 1)
+
+    @staticmethod
+    def compute_loopback_gain(volume_percent: float, boost_percent: float) -> float:
+        """
+        %100 üzeri ek dijital kazanç (taban sesten bağımsız).
+        %500 → ~2.5x (sürücü çökmesini önlemek için sınırlı).
+        """
+        if boost_percent <= 100:
+            return 1.0
+        extra = (boost_percent - 100.0) / 100.0
+        return min(2.5, 1.0 + extra * 0.375)
 
     def _scalar_to_db(self, scalar: float) -> float:
         min_db, max_db, _ = self._get_volume_range_db()
         scalar = max(0.0, min(1.0, scalar))
         return min_db + scalar * (max_db - min_db)
 
-    def _apply_master_db(self, volume_percent: float, boost_percent: float) -> float:
-        scalar = self.compute_effective_scalar(volume_percent, boost_percent)
+    def _set_master_scalar(self, scalar: float) -> None:
         iface = self._volume_interface
         if not iface:
-            return scalar
-
+            return
+        scalar = max(0.0, min(1.0, scalar))
         target_db = self._scalar_to_db(scalar)
         try:
             self._applying = True
@@ -222,62 +228,128 @@ class AudioController:
                 pass
         finally:
             self._applying = False
-        return scalar
 
-    def _boost_audio_sessions(self, boost_percent: float) -> None:
-        """Uygulama oturumlarının sesini de boost ile günceller."""
-        if boost_percent <= 100:
-            return
-        multiplier = boost_percent / 100.0
-        try:
-            sessions = AudioUtilities.GetAllSessions()
-        except Exception:
+    def _stop_ultra_boost(self, restore_volume: float | None = None) -> None:
+        self._loopback.stop()
+        self._ultra_boost_active = False
+        if restore_volume is not None:
+            self._set_master_scalar(restore_volume / 100.0)
+        elif self._saved_scalar_before_ultra is not None:
+            self._set_master_scalar(self._saved_scalar_before_ultra)
+        self._saved_scalar_before_ultra = None
+
+    def _start_ultra_boost(
+        self, volume_percent: float, boost_percent: float
+    ) -> None:
+        gain = self.compute_loopback_gain(volume_percent, boost_percent)
+        if gain <= 1.01:
+            self._stop_ultra_boost(volume_percent)
             return
 
-        for session in sessions:
-            if session.ProcessId == 0:
-                continue
+        device_name = self.get_default_device_name()
+        iface = self._volume_interface
+
+        if not self._ultra_boost_active and iface:
             try:
-                vol_ctrl = session.SimpleAudioVolume
-                current = vol_ctrl.GetMasterVolume()
-                new_vol = min(1.0, current * multiplier)
-                if new_vol > current + 0.01:
-                    vol_ctrl.SetMasterVolume(new_vol, None)
+                self._saved_scalar_before_ultra = iface.GetMasterVolumeLevelScalar()
             except Exception:
-                continue
+                self._saved_scalar_before_ultra = volume_percent / 100.0
 
-    def _apply_loudness_equalization(self, boost_percent: float) -> None:
+        # Taban sesi koru — loopback başarısız olsa bile ses kaybolmasın
+        base_scalar = max(0.35, min(1.0, volume_percent / 100.0))
+        self._set_master_scalar(base_scalar)
+
+        if not self._loopback.is_running:
+            self._loopback.start(device_name, gain)
+            self._wait_loopback_ready()
+        else:
+            self._loopback.set_gain(gain)
+
+        if not self._loopback.is_running:
+            fallback = min(1.0, (volume_percent / 100.0) * (boost_percent / 100.0))
+            self._set_master_scalar(fallback)
+            self._ultra_boost_active = False
+            err = self._loopback.last_error or "Loopback başlatılamadı"
+            self._last_enhancement_message = (
+                f"Ultra boost devre dışı ({err}). Sistem sesi %{int(fallback * 100)}."
+            )
+            return
+
+        self._ultra_boost_active = True
+        err = self._loopback.last_error
+        if err:
+            self._last_enhancement_message = f"Ultra boost uyarı: {err}"
+        else:
+            extra_pct = int(round((gain - 1.0) * 100))
+            self._last_enhancement_message = (
+                f"Ultra boost aktif — taban %{int(volume_percent)} + "
+                f"ek ~%{extra_pct} dijital güçlendirme"
+            )
+
+    def _wait_loopback_ready(self, timeout: float = 0.6) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self._loopback.is_running:
+                return
+            if self._loopback.last_error:
+                return
+            time.sleep(0.05)
+
+    def _apply_enhancements(self, boost_percent: float, keep_message: str = "") -> None:
+        messages: list[str] = []
+        if keep_message:
+            messages.append(keep_message)
+
+        if is_equalizer_apo_installed():
+            _ok, msg = set_equalizer_apo_preamp(boost_percent)
+            if msg:
+                messages.append(msg)
+
         want_leq = boost_percent >= self.LEQ_BOOST_THRESHOLD
-        if want_leq == self._leq_enabled:
-            return
+        if want_leq != self._leq_enabled:
+            device_id = self.get_device_id()
+            guid = device_id_to_registry_guid(device_id) if device_id else None
+            if guid:
+                ok, msg = set_loudness_equalization(guid, want_leq, boost_percent)
+                if ok:
+                    self._leq_enabled = want_leq
+                if msg:
+                    messages.append(msg)
 
-        device_id = self.get_device_id()
-        if not device_id:
-            return
-        guid = device_id_to_registry_guid(device_id)
-        if not guid:
-            self._last_enhancement_message = "Cihaz GUID bulunamadı."
-            return
-
-        ok, msg = set_loudness_equalization(guid, want_leq)
-        self._last_enhancement_message = msg
-        if ok:
-            self._leq_enabled = want_leq
-            if want_leq:
-                self._refresh_endpoint()
+        if messages:
+            self._last_enhancement_message = " · ".join(messages)
 
     def apply_volume_and_boost(
         self, volume_percent: float, boost_percent: float
     ) -> float:
-        scalar = self._apply_master_db(volume_percent, boost_percent)
-        self._boost_audio_sessions(boost_percent)
-        self._apply_loudness_equalization(boost_percent)
+        self._last_enhancement_message = ""
+        effective = self.compute_effective_percent(volume_percent, boost_percent)
+
+        if boost_percent >= self.ULTRA_BOOST_THRESHOLD:
+            self._start_ultra_boost(volume_percent, boost_percent)
+            ultra_msg = self._last_enhancement_message
+            self._apply_enhancements(boost_percent, keep_message=ultra_msg)
+            return effective / 100.0
+
+        self._stop_ultra_boost(volume_percent)
+        scalar = min(1.0, self.compute_loopback_gain(volume_percent, 100.0))
+        self._set_master_scalar(scalar)
+
+        if boost_percent < self.LEQ_BOOST_THRESHOLD and self._leq_enabled:
+            device_id = self.get_device_id()
+            guid = device_id_to_registry_guid(device_id) if device_id else None
+            if guid:
+                set_loudness_equalization(guid, False, boost_percent)
+                self._leq_enabled = False
+
         return scalar
 
     def set_boost_only(self, volume_percent: float, boost_percent: float) -> float:
         return self.apply_volume_and_boost(volume_percent, boost_percent)
 
     def get_effective_percent(self, volume_percent: float, boost_percent: float) -> float:
-        return round(
-            self.compute_effective_scalar(volume_percent, boost_percent) * 100, 1
-        )
+        return self.compute_effective_percent(volume_percent, boost_percent)
+
+    def shutdown(self) -> None:
+        self._stop_ultra_boost()
+        self.set_external_change_handler(None)
